@@ -34,6 +34,9 @@ class VLMReasoningAgent:
         use_todo_list=True,
         backtrack_second_chance=True,
         use_backtrack=True,
+        use_structured_planner=False,
+        planner_max_todo_items=16,
+        planner_max_retries=2,
     ):
         # LA / VA endpoint config is read from environment (see .env.example).
         # Six env vars match the prior LaViRA release naming convention:
@@ -71,6 +74,17 @@ class VLMReasoningAgent:
         self.allow_move_behind = allow_move_behind
         self.use_todo_list = use_todo_list
         self.backtrack_second_chance = backtrack_second_chance
+        self.use_structured_planner = bool(use_structured_planner)
+        self._planner_settings = None
+        if self.use_structured_planner:
+            from planner import PlannerSettings
+
+            self._planner_settings = PlannerSettings(
+                max_todo_items=planner_max_todo_items,
+                max_retries=planner_max_retries,
+            )
+        self.last_planner_error = ""
+        self.last_planner_retries = 0
         self.task_type = task_type
         self.P = get_prompts(task_type)
         self.guideline = ""
@@ -80,6 +94,62 @@ class VLMReasoningAgent:
         self.log_dir = log_dir
         self.last_object = ''
         self.last_va_log_dir = None  # cached path of most recent VA save dir
+
+    def _structured_navigation_decision(
+        self,
+        output_text,
+        allowed_directions,
+        backtrack_ids=(),
+        messages=None,
+        log_path=None,
+    ):
+        """Validate an LA reply, retry malformed decisions, and apply safe state."""
+        from planner import parse_navigation_decision
+
+        settings = self._planner_settings
+        valid_ids = tuple(value for value in backtrack_ids if type(value) is int)
+        decision = parse_navigation_decision(
+            output_text,
+            allowed_directions=allowed_directions,
+            backtrack_ids=valid_ids,
+            max_todo_items=settings.max_todo_items,
+        )
+        retries = 0
+        while decision.retryable and retries < settings.max_retries and messages is not None:
+            output_text = self.model.generate(
+                messages=messages,
+                max_new_tokens=8192,
+                temperature=0.0,
+                use_la=True,
+                log_path=log_path,
+            )
+            logger.info("Structured planner retry %d response: %s", retries + 1, output_text)
+            retries += 1
+            decision = parse_navigation_decision(
+                output_text,
+                allowed_directions=allowed_directions,
+                backtrack_ids=valid_ids,
+                max_todo_items=settings.max_todo_items,
+            )
+
+        self.last_planner_retries = retries
+        self.last_planner_error = decision.error
+        if decision.valid:
+            if self.use_todo_list and decision.todo_updates:
+                self._apply_todo_updates(list(decision.todo_updates))
+                logger.info("Applied validated TODO updates. Current list: %s", self.todo_list)
+            self.reasoning_todo = decision.reasoning_todo or decision.reasoning
+            self.stair = decision.stair
+            if self.stair:
+                logger.info("Structured planner stair state: %s", self.stair)
+        else:
+            logger.warning(
+                "Structured planner rejected LA output after %d retr%s: %s",
+                retries,
+                "y" if retries == 1 else "ies",
+                decision.error,
+            )
+        return decision.to_dict()
 
     def _ensure_va_in_step(self, episode_id, step):
         """Ensure step_<step>/ has a VA save. If VA wasn't called this step, copy
@@ -377,6 +447,7 @@ class VLMReasoningAgent:
         # filtering by distance happens below in the available_ids block.
         num_waypoints = len([t for t in visited_targets[:-1] if 'description' in t])
         should_consider_backtrack = 1
+        available_backtrack_ids = []
 
         content = [{"type": "text", "text": f"Navigation Task: \"{instruction}\"\n\nNavigation History:"}]
         content.extend(history_content)
@@ -515,6 +586,7 @@ class VLMReasoningAgent:
                 available_ids = [str(i) for i in range(len(visited_targets) - 1)]
 
             if available_ids:
+                available_backtrack_ids = [int(value) for value in available_ids]
                 id_list_str = ", ".join(available_ids)
                 action_list_items.append(f"   - backtrack to <waypoint_id> - return to a previous waypoint (Available IDs: {id_list_str})")
                 action_desc += ' or "backtrack to <waypoint_id>"'
@@ -558,13 +630,21 @@ class VLMReasoningAgent:
         output_text = self.model.generate(
             messages=messages,
             max_new_tokens=8192,
-            temperature=0.7,
+            temperature=0.0 if self.use_structured_planner else 0.7,
             use_la=True,
             log_path=log_path,
         )
 
         logger.info('LA-response:')
         logger.info(f"{output_text}")
+        if self.use_structured_planner:
+            return self._structured_navigation_decision(
+                output_text,
+                allowed_directions=valid_directions,
+                backtrack_ids=available_backtrack_ids,
+                messages=messages,
+                log_path=log_path,
+            )
         json_match = re.search(r'\{.*\}', output_text, re.DOTALL)
 
         retry_count = 0
@@ -725,22 +805,42 @@ class VLMReasoningAgent:
         logger.info('TODO+LastObject Output:' if self.task_type == "VLN" else 'TODO List Output:')
         logger.info("%s", output_text)
 
-        # Parse JSON TODO list (also picks up last_object if present)
-        self.todo_list = self._parse_todo_json(output_text, instruction)
-        logger.info(f"Parsed TODO list ({len(self.todo_list)} items): {self.todo_list}")
+        if self.use_structured_planner:
+            from planner import parse_initial_plan
 
-        if self.task_type == "VLN":
-            import re as _re, json as _json
-            m = _re.search(r'\{[\s\S]*\}', output_text)
-            if m:
-                try:
-                    data = _json.loads(m.group())
-                    lo = data.get("last_object", "")
-                    if isinstance(lo, str) and lo.strip():
-                        self.last_object = lo.strip()
-                        logger.info(f"Last Object (merged): {self.last_object}")
-                except Exception as e:
-                    logger.warning(f"Failed to parse last_object from merged output: {e}")
+            plan = parse_initial_plan(
+                output_text,
+                instruction,
+                max_items=self._planner_settings.max_todo_items,
+            )
+            self.todo_list = [dict(item) for item in plan.tasks]
+            if self.task_type == "VLN" and plan.last_object:
+                self.last_object = plan.last_object
+                logger.info("Last Object (merged, validated): %s", self.last_object)
+            logger.info(
+                "Parsed initial plan (%d items, valid=%s, error=%s): %s",
+                len(self.todo_list),
+                plan.valid,
+                plan.error or "none",
+                self.todo_list,
+            )
+        else:
+            # Baseline path: parse JSON TODO list and merged last_object.
+            self.todo_list = self._parse_todo_json(output_text, instruction)
+            logger.info(f"Parsed TODO list ({len(self.todo_list)} items): {self.todo_list}")
+
+            if self.task_type == "VLN":
+                import re as _re, json as _json
+                m = _re.search(r'\{[\s\S]*\}', output_text)
+                if m:
+                    try:
+                        data = _json.loads(m.group())
+                        lo = data.get("last_object", "")
+                        if isinstance(lo, str) and lo.strip():
+                            self.last_object = lo.strip()
+                            logger.info(f"Last Object (merged): {self.last_object}")
+                    except Exception as e:
+                        logger.warning(f"Failed to parse last_object from merged output: {e}")
 
         # Fallback: if last_object still empty (parse failed or non-VLN), call separate API
         self._ensure_last_object(instruction, initial_views, episode_id=episode_id, step=step)
@@ -797,6 +897,15 @@ class VLMReasoningAgent:
             return
         if not isinstance(self.todo_list, list):
             # Legacy string TODO, skip updates
+            return
+        if self.use_structured_planner:
+            from planner import apply_todo_updates
+
+            self.todo_list = apply_todo_updates(
+                self.todo_list,
+                updates,
+                max_items=self._planner_settings.max_todo_items,
+            )
             return
         # Only two statuses — "pending" and "completed". No in_progress.
         VALID_STATUS = ("pending", "completed")
@@ -1513,7 +1622,20 @@ class VLMReasoningAgent:
         )
         
         logger.info(f"Replan Output: {output_text}")
-        
+
+        if self.use_structured_planner:
+            response = self._structured_navigation_decision(
+                output_text,
+                allowed_directions=valid_directions,
+                backtrack_ids=(),
+                messages=messages,
+                log_path=log_path,
+            )
+            direction = response.get("direction", "forward")
+            # Preserve the legacy replan payload consumed by the evaluator.
+            response["action"] = "navigate to " + direction
+            return direction, response
+
         # Parse JSON
         import json
         import re
@@ -1549,6 +1671,8 @@ class VLMReasoningAgent:
         self.stair = False
         self.todo_list = None
         self.last_object = ''
+        self.last_planner_error = ""
+        self.last_planner_retries = 0
 
     def query_llm_oracle(self, panorama_frames, instruction):
         """EQA Oracle: answer the EQA question from 4 panorama views at the destination.

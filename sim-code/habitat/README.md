@@ -143,6 +143,14 @@ bash eval_scripts/mp3d_eqa.sh     # MP3D-EQA
 
 Each 100-episode task takes roughly 1 hour with 20 parallel workers (`NPROC=20`).
 
+### Language planner extension
+
+The opt-in structured language planner validates LA decisions, bounds and
+version-checks TODO-memory edits, retries malformed replies, and safely
+re-validates second-chance backtrack choices. It is disabled by default so the
+official baseline stays unchanged. See [`planner/README.md`](planner/README.md)
+for its responsibility boundary, config switches, and offline tests.
+
 ## Docker Setup
 
 Alternatively, build the full environment from the provided `Dockerfile` — Ubuntu 22.04 / CUDA 11.8, Habitat-Sim 0.1.7 (built from source), Habitat-Lab, GroundingDINO, Segment Anything, and a Python 3.8 `lavira` conda env — instead of the manual setup above:

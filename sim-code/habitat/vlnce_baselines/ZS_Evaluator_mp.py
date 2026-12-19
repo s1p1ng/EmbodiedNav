@@ -148,6 +148,10 @@ class ZeroShotVlnEvaluatorMP(BaseTrainer):
         self.task_type = getattr(config, 'TASK_TYPE', 'VLN')
         self.use_todo_list = getattr(config.EVAL, 'USE_TODO_LIST', True)
         self.backtrack_second_chance = getattr(config.EVAL, 'BACKTRACK_SECOND_CHANCE', True)
+        planner_config = getattr(config, 'PLANNER', None)
+        self.use_structured_planner = bool(
+            getattr(planner_config, 'ENABLED', False)
+        )
         self.agent = VLMReasoningAgent(
             self.visualizer,
             task_type=self.task_type,
@@ -158,6 +162,11 @@ class ZeroShotVlnEvaluatorMP(BaseTrainer):
             log_dir=debug_log_dir,
             use_todo_list=self.use_todo_list,
             backtrack_second_chance=self.backtrack_second_chance,
+            use_structured_planner=self.use_structured_planner,
+            planner_max_todo_items=getattr(
+                planner_config, 'MAX_TODO_ITEMS', 16
+            ),
+            planner_max_retries=getattr(planner_config, 'MAX_RETRIES', 2),
         )
 
         # The IPlanner backend was removed; this flag stays False so the inert

@@ -84,6 +84,16 @@ _C.EVAL.USE_CONTINUOUS_HISTORY = True
 # history (more LA input tokens, finer temporal context).
 _C.EVAL.HISTORY_INTERVAL = 2
 
+# -----------------------------------------------------------------------------
+# LANGUAGE PLANNER CONFIG
+# -----------------------------------------------------------------------------
+# Opt-in structured planning layer. Disabled by default so the official
+# baseline remains unchanged and the two behaviours can be compared directly.
+_C.PLANNER = CN()
+_C.PLANNER.ENABLED = False
+_C.PLANNER.MAX_TODO_ITEMS = 16
+_C.PLANNER.MAX_RETRIES = 2
+
 
 def purge_keys(config: CN, keys: List[str]) -> None:
     for k in keys:
